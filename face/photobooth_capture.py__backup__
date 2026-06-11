@@ -1,0 +1,366 @@
+"""
+Oak-D Lite Photobooth Face Detection
+Capture sharp images with face bounding boxes and metadata.
+Press SPACE to capture, Q to quit.
+"""
+
+import depthai as dai
+import numpy as np
+import cv2
+import json
+import os
+from datetime import datetime
+
+# Try to use ParsingNeuralNetwork from depthai-nodes (same as working example)
+try:
+    from depthai_nodes.node import ParsingNeuralNetwork
+    USE_PARSING_NN = True
+except ImportError:
+    USE_PARSING_NN = False
+    print("depthai-nodes not installed, using MobileNetDetectionNetwork")
+
+# =============================================================================
+# CONFIGURATION
+# =============================================================================
+
+# Camera settings
+RGB_RESOLUTION = (1920, 1080)  # Full resolution for sharp captures
+PREVIEW_RESOLUTION = (640, 480)  # Lower res for face detection preview
+JPEG_QUALITY = 95  # 0-100, higher = better quality, larger file
+
+# Depth settings (for filtering noisy detections)
+DEPTH_ENABLED = True  # Use depth to filter face detections
+DEPTH_MIN_MM = 300  # Minimum depth in millimeters (30cm)
+DEPTH_MAX_MM = 3000  # Maximum depth in millimeters (3m)
+DEPTH_THRESHOLD_MM = 100  # Max depth variance within face bbox
+
+# Face detection
+FACE_CONFIDENCE_THRESHOLD = 0.5  # Minimum confidence for face detection
+
+# Output
+OUTPUT_DIR = "captures"  # Directory to save images and metadata
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+# Camera sockets
+RGB_SOCKET = dai.CameraBoardSocket.CAM_A
+LEFT_SOCKET = dai.CameraBoardSocket.CAM_B  # For stereo depth
+RIGHT_SOCKET = dai.CameraBoardSocket.CAM_C
+
+# =============================================================================
+# PIPELINE SETUP
+# =============================================================================
+
+def create_pipeline():
+    pipeline = dai.Pipeline()
+    
+    # RGB Camera - main camera for high-res captures
+    # Using depthai-nodes API (same as working head_pose.py)
+    cam_rgb = pipeline.create(dai.node.Camera).build(RGB_SOCKET)
+    
+    # Request outputs from RGB camera
+    preview = cam_rgb.requestOutput(PREVIEW_RESOLUTION, dai.ImgFrame.Type.BGR888p)
+    rgb_video = cam_rgb.requestOutput(RGB_RESOLUTION, dai.ImgFrame.Type.BGR888p)
+    
+    # Stereo cameras for depth
+    stereo = None
+    depth_q = None
+    
+    if DEPTH_ENABLED:
+        stereo = pipeline.create(dai.node.StereoDepth)
+        stereo.setDefaultProfilePreset(dai.node.StereoDepth.PresetMode.HIGH_DETAIL)
+        stereo.setDepthAlign(dai.CameraBoardSocket.CAM_A)
+        
+        cam_left = pipeline.create(dai.node.Camera).build(LEFT_SOCKET)
+        cam_right = pipeline.create(dai.node.Camera).build(RIGHT_SOCKET)
+        
+        # Link mono camera outputs to stereo depth inputs
+        cam_left.getOutputs()[0].link(stereo.left)
+        cam_right.getOutputs()[0].link(stereo.right)
+        depth_q = stereo.depth.createOutputQueue()
+    
+    # Face detection neural network
+    if USE_PARSING_NN:
+        # Using depthai-nodes (recommended, matches working example)
+        face_nn = pipeline.create(ParsingNeuralNetwork).build(
+            preview, 
+            dai.NNModelDescription("luxonis/yunet:640x480")
+        )
+    else:
+        # Fallback to MobileNetDetectionNetwork
+        face_nn = pipeline.create(dai.node.MobileNetDetectionNetwork)
+        face_nn.setConfidenceThreshold(FACE_CONFIDENCE_THRESHOLD)
+        face_nn.input.setBlocking(False)
+        
+        # Need to resize preview to NN input
+        manip = pipeline.create(dai.node.ImageManip)
+        manip.setResizeThumbnail(*PREVIEW_RESOLUTION)
+        preview.link(manip.inputImage)
+        manip.out.link(face_nn.input)
+    
+    # Face detection output queue
+    face_q = face_nn.out.createOutputQueue()
+    
+    return pipeline, {
+        "rgb_video": rgb_video.createOutputQueue(),
+        "preview": preview.createOutputQueue(),
+        "face": face_q,
+        "depth": depth_q
+    }
+
+
+# =============================================================================
+# BBOX UTILITIES
+# =============================================================================
+
+def get_bbox_from_detection(det, w, h):
+    """Extract bounding box from detection object."""
+    if hasattr(det, 'xmin'):
+        # MobileNetDetectionNetwork format
+        x_min = det.xmin * w
+        y_min = det.ymin * h
+        x_max = det.xmax * w
+        y_max = det.ymax * h
+        confidence = det.confidence
+    elif hasattr(det, 'rotated_rect'):
+        # ParsingNeuralNetwork format (from head_pose.py)
+        rect = det.rotated_rect
+        cx = int(rect.center.x * w)
+        cy = int(rect.center.y * h)
+        bw = int(rect.size.width * w)
+        bh = int(rect.size.height * h)
+        x_min = max(0, cx - bw // 2)
+        y_min = max(0, cy - bh // 2)
+        x_max = min(w, cx + bw // 2)
+        y_max = min(h, cy + bh // 2)
+        confidence = 1.0  # ParsingNeuralNetwork doesn't expose confidence directly
+    else:
+        return None
+    
+    return {
+        "x_min": x_min,
+        "y_min": y_min,
+        "x_max": x_max,
+        "y_max": y_max,
+        "x_min_norm": x_min / w,
+        "y_min_norm": y_min / h,
+        "x_max_norm": x_max / w,
+        "y_max_norm": y_max / h,
+        "confidence": float(confidence)
+    }
+
+
+def draw_detection(frame, det, w, h):
+    """Draw detection bounding box on frame."""
+    if hasattr(det, 'xmin'):
+        x_min = int(det.xmin * w)
+        y_min = int(det.ymin * h)
+        x_max = int(det.xmax * w)
+        y_max = int(det.ymax * h)
+        confidence = det.confidence
+    elif hasattr(det, 'rotated_rect'):
+        rect = det.rotated_rect
+        cx = int(rect.center.x * w)
+        cy = int(rect.center.y * h)
+        bw = int(rect.size.width * w)
+        bh = int(rect.size.height * h)
+        x_min = max(0, cx - bw // 2)
+        y_min = max(0, cy - bh // 2)
+        x_max = min(w, cx + bw // 2)
+        y_max = min(h, cy + bh // 2)
+        confidence = 1.0
+    else:
+        return
+    
+    cv2.rectangle(frame, (x_min, y_min), (x_max, y_max), (0, 255, 0), 2)
+    cv2.putText(
+        frame, f"{confidence:.2f}", 
+        (x_min, y_min - 10), 
+        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1
+    )
+
+
+# =============================================================================
+# SAVE FUNCTIONS
+# =============================================================================
+
+def save_capture(frame, faces, depth_frame=None, preview_w=None, preview_h=None):
+    """Save image and metadata with face bounding boxes."""
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    
+    # Save image
+    img_path = os.path.join(OUTPUT_DIR, f"{timestamp}.jpg")
+    cv2.imwrite(img_path, frame, [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY])
+    
+    # High-res dimensions
+    h, w = frame.shape[:2]
+    
+    # Prepare metadata
+    metadata = {
+        "timestamp": datetime.now().isoformat(),
+        "image_path": img_path,
+        "image_resolution": {"width": w, "height": h},
+        "faces": []
+    }
+    
+    # Use preview dimensions for normalization if provided, otherwise use high-res
+    norm_w = preview_w if preview_w else w
+    norm_h = preview_h if preview_h else h
+    
+    for det in faces:
+        bbox = get_bbox_from_detection(det, norm_w, norm_h)
+        if bbox is None:
+            continue
+        
+        # Scale bbox to high-res frame coordinates
+        x_min = int(bbox["x_min_norm"] * w)
+        y_min = int(bbox["y_min_norm"] * h)
+        x_max = int(bbox["x_max_norm"] * w)
+        y_max = int(bbox["y_max_norm"] * h)
+        
+        # Filter by depth if enabled
+        avg_depth = None
+        if depth_frame is not None and DEPTH_ENABLED:
+            # Use high-res coordinates for depth ROI
+            depth_roi = depth_frame[y_min:y_max, x_min:x_max]
+            if depth_roi.size > 0:
+                valid_depths = depth_roi[
+                    (depth_roi > DEPTH_MIN_MM) & (depth_roi < DEPTH_MAX_MM)
+                ]
+                if len(valid_depths) > 0:
+                    avg_depth = float(np.mean(valid_depths))
+                    depth_std = float(np.std(valid_depths))
+                    
+                    # Skip if depth is unreliable
+                    if (avg_depth < DEPTH_MIN_MM or avg_depth > DEPTH_MAX_MM or 
+                        depth_std > DEPTH_THRESHOLD_MM):
+                        continue
+        
+        face_data = {
+            "bbox": [x_min, y_min, x_max, y_max],
+            "bbox_normalized": [
+                bbox["x_min_norm"], bbox["y_min_norm"], 
+                bbox["x_max_norm"], bbox["y_max_norm"]
+            ],
+            "confidence": bbox["confidence"]
+        }
+        
+        if avg_depth is not None:
+            face_data["depth_mm"] = round(avg_depth, 2)
+        
+        metadata["faces"].append(face_data)
+    
+    # Save metadata
+    meta_path = os.path.join(OUTPUT_DIR, f"{timestamp}.json")
+    with open(meta_path, "w") as f:
+        json.dump(metadata, f, indent=2)
+    
+    print(f"Saved: {img_path}")
+    print(f"Metadata: {meta_path}")
+    print(f"Detected {len(metadata['faces'])} valid face(s)")
+    
+    return img_path, meta_path
+
+
+# =============================================================================
+# MAIN
+# =============================================================================
+
+def main():
+    pipeline, queues = create_pipeline()
+    
+    # Use pipeline.start() directly (matches working head_pose.py)
+    # depthai-nodes handles device connection internally
+    with pipeline:
+        pipeline.start()
+        print("Oak-D Photobooth - Press SPACE to capture, Q to quit")
+        print(f"Output directory: {os.path.abspath(OUTPUT_DIR)}")
+        print(f"Depth filtering: {'ENABLED' if DEPTH_ENABLED else 'DISABLED'}")
+        print(f"Using NN: {'ParsingNeuralNetwork' if USE_PARSING_NN else 'MobileNetDetectionNetwork'}")
+        
+        cv2.namedWindow("Photobooth Preview", cv2.WINDOW_NORMAL)
+        
+        # Track preview dimensions for bbox normalization
+        preview_w, preview_h = PREVIEW_RESOLUTION
+        
+        while pipeline.isRunning():
+            # Get frames
+            preview_msg = queues["preview"].tryGet()
+            face_msg = queues["face"].tryGet()
+            depth_msg = queues["depth"].tryGet() if queues["depth"] else None
+            
+            frame = None
+            depth_frame = None
+            depth_colormap = None
+            faces = []
+            
+            if preview_msg:
+                frame = preview_msg.getCvFrame()
+                preview_h, preview_w = frame.shape[:2]
+            
+            if face_msg:
+                if USE_PARSING_NN:
+                    # ParsingNeuralNetwork outputs detections
+                    if hasattr(face_msg, 'detections'):
+                        faces = face_msg.detections
+                    elif hasattr(face_msg, 'getDetections'):
+                        faces = face_msg.getDetections()
+                    else:
+                        faces = [face_msg]
+                else:
+                    # MobileNetDetectionNetwork
+                    faces = face_msg.detections
+            
+            if depth_msg and DEPTH_ENABLED:
+                depth_frame = depth_msg.getFrame()
+                # Colormap for visualization
+                depth_colormap = cv2.applyColorMap(
+                    cv2.convertScaleAbs(depth_frame, alpha=0.03), 
+                    cv2.COLORMAP_JET
+                )
+            
+            # Display
+            if frame is not None:
+                h, w = frame.shape[:2]
+                
+                # Draw face bounding boxes on preview
+                for det in faces:
+                    draw_detection(frame, det, w, h)
+                
+                # Show depth overlay if enabled
+                if depth_colormap is not None and DEPTH_ENABLED:
+                    # Resize depth to match preview
+                    depth_display = cv2.resize(depth_colormap, (w, h))
+                    # Blend with preview
+                    blended = cv2.addWeighted(frame, 0.7, depth_display, 0.3, 0)
+                    cv2.imshow("Photobooth Preview", blended)
+                else:
+                    cv2.imshow("Photobooth Preview", frame)
+            
+            # Handle keypress
+            key = cv2.waitKey(1) & 0xFF
+            
+            if key == ord(' '):  # SPACE - capture
+                print("Capturing...")
+                
+                # Get high-res frame
+                rgb_msg = queues["rgb_video"].get()
+                high_res_frame = rgb_msg.getCvFrame()
+                
+                # Get current depth if enabled
+                current_depth = None
+                if DEPTH_ENABLED and queues["depth"]:
+                    depth_msg = queues["depth"].get()
+                    current_depth = depth_msg.getFrame()
+                
+                # Save with preview dimensions for normalization
+                save_capture(high_res_frame, faces, current_depth, preview_w, preview_h)
+                
+            elif key in (ord('q'), 27):  # Q or ESC - quit
+                print("Exiting...")
+                break
+    
+    cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()
